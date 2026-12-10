@@ -2,7 +2,8 @@
 and read_feed go beyond fetch_url's flat text-stripping; calculate and
 convert_units are pure computation, no network; get_exchange_rate uses
 Frankfurter (https://api.frankfurter.dev), a keyless, free, ECB-sourced
-rate API, so it needs no Secrets Vault wiring.
+rate API, so it needs no Secrets Vault wiring. A second keyless host with the
+same ECB rates and response shape is asked only when Frankfurter is down.
 
 calculate deliberately does NOT use Python eval() — it walks a restricted
 AST, allowlisting only numeric literals, arithmetic operators, and a small
@@ -249,16 +250,35 @@ def _convert_units(value: float, from_unit: str, to_unit: str) -> str:
 # get_exchange_rate
 # ---------------------------------------------------------------------------
 
+_EXCHANGE_RATE_URLS = (
+    "https://api.frankfurter.dev/v1/latest",
+    "https://allratestoday.com/api/compat/frankfurter/latest",
+)
+
+
+async def _fetch_exchange_rates(from_currency: str, to_currency: str) -> dict:
+    """First usable answer wins. A 4xx other than 429 is about the request
+    itself (unknown currency), so it is raised without asking the next host."""
+    last_error: Exception | None = None
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        for url in _EXCHANGE_RATE_URLS:
+            try:
+                resp = await client.get(url, params={"base": from_currency, "symbols": to_currency})
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code < 500 and e.response.status_code != 429:
+                    raise
+                last_error = e
+            except (httpx.RequestError, json.JSONDecodeError) as e:
+                last_error = e
+    raise last_error
+
+
 async def _get_exchange_rate(from_currency: str, to_currency: str, amount: float) -> str:
     from_currency, to_currency = from_currency.upper(), to_currency.upper()
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                "https://api.frankfurter.dev/v1/latest",
-                params={"base": from_currency, "symbols": to_currency},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        data = await _fetch_exchange_rates(from_currency, to_currency)
     except Exception as e:
         return json.dumps({"error": f"Failed to fetch exchange rate: {e}"})
 
